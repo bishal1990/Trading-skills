@@ -1,0 +1,12 @@
+services:
+  signal-agent:
+    build: .
+    container_name: signal-agent
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Paper trading is enforced here as well as in code; live needs ALLOW_LIVE_TRADING too.
+      TRADING_MODE: paper
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
