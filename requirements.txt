@@ -1,0 +1,6 @@
+pandas>=2.2
+numpy>=1.26
+APScheduler>=3.10,<4
+pandas_market_calendars>=4.4
+requests>=2.31
+PyYAML>=6.0

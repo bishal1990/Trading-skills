@@ -1,0 +1,9 @@
+[project]
+name = "signal-agent"
+version = "0.2.0"
+description = "Minervini-style S&P 500 swing trading scanner and paper-trading engine"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

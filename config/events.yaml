@@ -1,0 +1,5 @@
+# Optional earnings dates. New buys are skipped when a company reports within
+# EARNINGS_BUFFER_DAYS calendar days. Companies not listed here are not checked.
+earnings:
+  # NVDA: ["2027-02-24"]
+  # TSLA: ["2027-01-27"]
