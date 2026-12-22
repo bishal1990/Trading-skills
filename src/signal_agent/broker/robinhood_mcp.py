@@ -34,7 +34,7 @@ class RobinhoodMCPClient(BrokerClient):
     def get_account_balance(self) -> float:
         self._todo()
 
-    def get_option_chain(self, underlying, spot, now):
+    def update_stop(self, symbol, stop):
         self._todo()
 
 
@@ -51,7 +51,7 @@ class DryRunBroker(BrokerClient):
         return self.shadow.get_positions()
 
     def submit_order(self, order: OrderRequest, now: datetime) -> OrderResult:
-        log.warning("DRY RUN - live order NOT sent: %s %s x%d", order.side, order.contract.symbol, order.qty)
+        log.warning("DRY RUN - live order NOT sent: %s %s x%d", order.side, order.symbol, order.qty)
         return self.shadow.submit_order(order, now)
 
     def cancel_order(self, order_id) -> bool:
@@ -60,8 +60,8 @@ class DryRunBroker(BrokerClient):
     def get_account_balance(self) -> float:
         return self.shadow.get_account_balance()
 
-    def get_option_chain(self, underlying, spot, now):
-        return self.shadow.get_option_chain(underlying, spot, now)
+    def update_stop(self, symbol, stop):
+        self.shadow.update_stop(symbol, stop)
 
     def __getattr__(self, name):
         return getattr(self.shadow, name)

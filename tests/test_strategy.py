@@ -1,108 +1,119 @@
-from datetime import datetime
+from dataclasses import replace
+from datetime import date
 
+import numpy as np
 import pandas as pd
+import pytest
 
-from signal_agent.config import ET
-from signal_agent.events import EventCalendar, MacroEvent
-from signal_agent.indicators import add_indicators
-from signal_agent.levels import KeyLevels
-from signal_agent.strategy import CALL, PUT, evaluate, near_wall, regime_ok, time_window
+from signal_agent.indicators import add_indicators, rs_ratings
+from signal_agent.strategy import BUY, NONE, SETUP, TREND, evaluate, find_base, find_contractions, market_uptrend, trend_template
 
-from .conftest import make_bars
+from .conftest import breakout_bars, steady
 
-OPEN = datetime(2026, 12, 16, 9, 30, tzinfo=ET)
-CLOSE = datetime(2026, 12, 16, 16, 0, tzinfo=ET)
+DAY = date(2026, 12, 16)
 
 
-def _trend_frame(settings, step=0.05, n=40, last_volume=2500.0):
-    df = make_bars(n=n, step=step)
-    df.iloc[-1, df.columns.get_loc("volume")] = last_volume
-    return add_indicators(df, settings)
+def judge(bars, s, day=DAY, rs=90, **kw):
+    return evaluate("X", add_indicators(bars), day, rs, s, **kw)
 
 
-def _now_after(df):
-    return (df.index[-1] + pd.Timedelta(minutes=5, seconds=3)).to_pydatetime()
+def test_breakout_from_vcp_is_a_buy(settings):
+    ev = judge(breakout_bars(), settings)
+    assert ev.status == BUY, ev.reasons
+    assert len(ev.base.depths) == 3
+    assert list(ev.base.depths) == sorted(ev.base.depths, reverse=True)
+    assert ev.base.pivot == pytest.approx(98.5 * 1.002)  # high of the last pullback, not of the base
+    assert ev.base.low == pytest.approx(95 * 0.998)
 
 
-def _eval(settings, df, bench=None, levels=None, events=None, now=None):
-    now = now or _now_after(df)
-    return evaluate(
-        "NVDA", df, now=now, session_open=OPEN, session_close=CLOSE,
-        benchmarks=bench if bench is not None else {"SPY": df, "QQQ": df},
-        levels=levels or KeyLevels(), events=events or EventCalendar([], {}), s=settings,
-    )
+def test_day_before_breakout_is_a_setup(settings):
+    assert judge(breakout_bars(), settings, day=date(2026, 12, 15)).status == SETUP
 
 
-def test_time_window(settings):
-    assert time_window(datetime(2026, 12, 16, 9, 40, tzinfo=ET), OPEN, CLOSE, settings).reason == "opening_buffer"
-    assert time_window(datetime(2026, 12, 16, 12, 0, tzinfo=ET), OPEN, CLOSE, settings).midday
-    assert time_window(datetime(2026, 12, 16, 15, 35, tzinfo=ET), OPEN, CLOSE, settings).reason == "late_day_cutoff"
-    early = datetime(2026, 11, 27, 13, 0, tzinfo=ET)
-    assert time_window(datetime(2026, 11, 27, 12, 45, tzinfo=ET), early.replace(hour=9, minute=30), early, settings).reason == "late_day_cutoff"
+@pytest.mark.parametrize(
+    "bars, kw, reason",
+    [
+        (breakout_bars(breakout_volume=6e5), {}, "breakout_volume_too_low"),
+        (breakout_bars(breakout_close=108), {}, "extended_past_pivot"),
+        (breakout_bars(), {"earnings_soon": True}, "earnings_soon"),
+    ],
+)
+def test_breakout_filters(settings, bars, kw, reason):
+    ev = judge(bars, settings, **kw)
+    assert ev.status == TREND and ev.reasons == [reason]
 
 
-def test_clean_uptrend_fires_call(settings):
-    df = _trend_frame(settings, n=34)  # last bar 12:15 start -> midday rules apply
-    ev = _eval(settings, df)
-    assert ev.passed, ev.reasons
-    assert ev.direction == CALL
+def test_future_bars_never_change_a_verdict(settings):
+    full = add_indicators(breakout_bars())
+    for n in (280, 320, 340, len(full) - 1):
+        day = full.index[n].date()
+        assert evaluate("X", full, day, 90, settings) == evaluate("X", add_indicators(breakout_bars().iloc[: n + 1]), day, 90, settings)
 
 
-def test_downtrend_fires_put(settings):
-    df = _trend_frame(settings, step=-0.05, n=28)
-    ev = _eval(settings, df)
-    assert ev.direction == PUT and ev.passed, ev.reasons
+GOOD = {"close": 100, "sma50": 90, "sma150": 80, "sma200": 70, "sma200_month_ago": 69, "high_52w": 110, "low_52w": 60}
 
 
-def test_low_rvol_blocks(settings):
-    df = _trend_frame(settings, n=28, last_volume=1000)
-    ev = _eval(settings, df)
-    assert not ev.passed and ev.reasons[0].startswith("rvol_below")
+@pytest.mark.parametrize(
+    "change, rs, failed",
+    [
+        ({}, 70, []),
+        ({"close": 75, "sma50": 74, "sma150": 76}, 70, ["above_150_200_sma", "sma50_above_150_200", "within_25pct_of_52w_high", "30pct_above_52w_low"]),
+        ({"sma150": 69}, 70, ["sma150_above_sma200"]),
+        ({"sma200_month_ago": 71}, 70, ["sma200_rising_1_month"]),
+        ({"sma50": 79}, 70, ["sma50_above_150_200"]),
+        ({"sma50": 101}, 70, ["above_sma50"]),
+        ({"low_52w": 80}, 70, ["30pct_above_52w_low"]),
+        ({"high_52w": 140}, 70, ["within_25pct_of_52w_high"]),
+        ({}, 69, ["rs_rating"]),
+        ({}, None, ["rs_rating"]),
+    ],
+)
+def test_each_trend_template_rule(settings, change, rs, failed):
+    assert set(trend_template(pd.Series(GOOD | change), rs, settings)) == set(failed)
 
 
-def test_stale_bar_is_rejected(settings):
-    df = _trend_frame(settings, n=28)
-    later = _now_after(df) + pd.Timedelta(minutes=15)
-    assert _eval(settings, df, now=later).reasons == ["stale_or_missing_bar"]
+def test_find_contractions():
+    high = np.array([100.0, 95, 90, 97, 92, 94])
+    low = np.array([99.0, 90, 80, 93, 90, 93])
+    assert [(i, j) for i, j, _ in find_contractions(high, low, 0.02)] == [(0, 2), (3, 4)]
 
 
-def test_macro_blackout(settings):
-    df = _trend_frame(settings, n=28)
-    now = _now_after(df)
-    cal = EventCalendar([MacroEvent("CPI", now + pd.Timedelta(minutes=10))], {})
-    assert _eval(settings, df, events=cal).reasons[0] == "macro_blackout:CPI"
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ({"min_contractions": 4}, "too_few_contractions"),
+        ({"max_contractions": 2}, "too_many_contractions"),
+        ({"base_min_days": 100}, "base_too_short"),
+        ({"max_base_depth_pct": 0.10}, "base_too_deep"),
+        ({"max_final_contraction_pct": 0.02}, "not_tight_enough"),
+        ({"tightening_ratio": 0.1}, "not_tight_enough"),
+    ],
+)
+def test_base_rules(settings, change, reason):
+    df = breakout_bars()
+    assert find_base(df, len(df) - 1, replace(settings, **change)) == (None, reason)
 
 
-def test_earnings_blackout(settings):
-    df = _trend_frame(settings, n=28)
-    cal = EventCalendar([], {"NVDA": [df.index[-1].date()]})
-    assert _eval(settings, df, events=cal).reasons == ["earnings_blackout"]
+def test_base_needs_volume_to_dry_up(settings):
+    df = breakout_bars()
+    df["volume"] = 1e6
+    assert find_base(df, len(df) - 1, settings) == (None, "volume_not_drying_up")
 
 
-def test_regime_against_blocks_call(settings):
-    df = _trend_frame(settings, n=28)
-    down = _trend_frame(settings, step=-0.05, n=28)
-    ev = _eval(settings, df, bench={"SPY": down, "QQQ": down})
-    assert ev.reasons[0].startswith("regime_against")
+def test_bad_data_is_skipped(settings):
+    assert judge(breakout_bars(), settings, day=date(2026, 12, 17)).reasons == ["missing_or_stale_bar"]
+    assert evaluate("X", None, DAY, 90, settings).reasons == ["missing_or_stale_bar"]
+    assert judge(breakout_bars(breakout_volume=0), settings).reasons == ["zero_volume"]
+    young = judge(breakout_bars().iloc[-200:], settings)
+    assert young.status == NONE and young.reasons == ["under_1_year_of_history"]
 
 
-def test_regime_one_vs_both(settings):
-    up = _trend_frame(settings, n=28)
-    down = _trend_frame(settings, step=-0.05, n=28)
-    assert regime_ok(CALL, {"SPY": up, "QQQ": down}, "one", settings)[0]
-    assert not regime_ok(CALL, {"SPY": up, "QQQ": down}, "both", settings)[0]
+def test_rs_rating_spans_1_to_99():
+    r = rs_ratings({"A": 0.1, "B": 0.5, "C": 0.9, "D": float("nan")})
+    assert r == {"A": 1, "B": 50, "C": 99}
 
 
-def test_near_wall(settings):
-    lv = KeyLevels(pdh=100.10, pdl=99.0)
-    assert near_wall(CALL, 100.0, 1.0, lv, settings) == 100.10  # just under PDH
-    assert near_wall(CALL, 100.2, 1.0, lv, settings) is None  # closed above -> confirmed
-    assert near_wall(PUT, 99.05, 0.1, lv, settings) == 99.0
-
-
-def test_overextension_blocks(settings):
-    df = _trend_frame(settings, n=28)
-    stretched = df["close"].iloc[-1] + 3 * df["atr"].iloc[-1]
-    df.iloc[-1, df.columns.get_loc("close")] = stretched
-    df.iloc[-1, df.columns.get_loc("high")] = stretched
-    assert "overextended_from_vwap" in _eval(settings, df).reasons
+def test_market_uptrend():
+    assert market_uptrend(add_indicators(steady(400, 500)), DAY)
+    assert not market_uptrend(add_indicators(steady(500, 400)), DAY)
+    assert not market_uptrend(None, DAY)

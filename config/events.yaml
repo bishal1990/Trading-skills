@@ -1,15 +1,5 @@
-# Macro releases and earnings dates that trigger blackouts.
-# Times are America/New_York. Update weekly; reloaded every morning at 09:25.
-#
-# Scanning pauses 15 minutes either side of each macro event.
-# A ticker is skipped on its earnings day and the 24 hours before it.
-
-macro:
-  # - {name: CPI, at: "2027-01-13T08:30"}
-  # - {name: FOMC decision, at: "2027-01-27T14:00"}
-  # - {name: Powell press conference, at: "2027-01-27T14:30"}
-  # - {name: NFP, at: "2027-01-08T08:30"}
-
+# Optional earnings dates. New buys are skipped when a company reports within
+# EARNINGS_BUFFER_DAYS calendar days. Companies not listed here are not checked.
 earnings:
   # NVDA: ["2027-02-24"]
   # TSLA: ["2027-01-27"]

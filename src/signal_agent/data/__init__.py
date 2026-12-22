@@ -10,5 +10,5 @@ def build_provider(settings):
     if settings.data_provider == "alpaca":
         from .alpaca import AlpacaDataProvider
 
-        return AlpacaDataProvider(settings.alpaca_key_id, settings.alpaca_secret_key, settings.alpaca_data_feed)
+        return AlpacaDataProvider(settings.alpaca_key_id, settings.alpaca_secret_key, settings.daily_feed, settings.intraday_feed)
     raise ValueError(f"Unknown DATA_PROVIDER {settings.data_provider!r}")

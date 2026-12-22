@@ -1,8 +1,8 @@
-"""Deterministic synthetic bars, for local smoke runs and tests without API keys."""
+"""Deterministic made-up prices, for offline smoke runs and tests. Never a guide to real results."""
 from __future__ import annotations
 
 import zlib
-from datetime import datetime
+from datetime import date, datetime, time
 
 import numpy as np
 import pandas as pd
@@ -10,32 +10,45 @@ import pandas as pd
 from ..config import ET
 from .base import COLUMNS, MarketDataProvider
 
+ORIGIN, HORIZON = "2020-01-01", "2030-12-31"
+
 
 class SyntheticDataProvider(MarketDataProvider):
     def __init__(self, seed: int = 7, frames: dict[str, pd.DataFrame] | None = None):
         self._seed = seed
-        self._frames = frames or {}
+        self._frames = dict(frames or {})  # daily bars
 
-    def get_bars(self, symbols: list[str], start: datetime, end: datetime) -> dict[str, pd.DataFrame]:
+    def get_daily(self, symbols: list[str], start: date, end: date) -> dict[str, pd.DataFrame]:
+        return {sym: self._daily(sym).loc[pd.Timestamp(start) : pd.Timestamp(end)].copy() for sym in symbols}
+
+    def get_intraday(self, symbols: list[str], start: datetime, end: datetime) -> dict[str, pd.DataFrame]:
+        """Each day walks in straight lines from open to low to high to close."""
         out = {}
         for sym in symbols:
-            df = self._frames.get(sym)
-            if df is None:
-                df = self._generate(sym, start, end)
+            daily = self._daily(sym).loc[pd.Timestamp(start.date()) : pd.Timestamp(end.date())]
+            parts = []
+            for day, b in daily.iterrows():
+                path = np.interp(np.arange(79), [0, 20, 58, 78], [b.open, b.low, b.high, b.close])
+                idx = pd.date_range(datetime.combine(day.date(), time(9, 30), tzinfo=ET), periods=78, freq="5min")
+                o, c = path[:-1], path[1:]
+                parts.append(pd.DataFrame({"open": o, "high": np.maximum(o, c), "low": np.minimum(o, c), "close": c, "volume": b.volume / 78}, index=idx))
+            df = pd.concat(parts) if parts else pd.DataFrame(columns=COLUMNS, index=pd.DatetimeIndex([], tz=ET), dtype=float)
             out[sym] = df[(df.index >= pd.Timestamp(start)) & (df.index < pd.Timestamp(end))]
         return out
 
-    def _generate(self, sym: str, start: datetime, end: datetime) -> pd.DataFrame:
-        idx = pd.date_range(pd.Timestamp(start).tz_convert(ET).floor("5min"), pd.Timestamp(end).tz_convert(ET), freq="5min")
-        idx = idx[(idx.dayofweek < 5) & (idx.hour >= 4) & (idx.hour < 20)]
-        rng = np.random.default_rng(zlib.crc32(f"{sym}:{self._seed}".encode()))
-        base = 50 + (sum(map(ord, sym)) % 400)
-        rets = rng.normal(0.0001, 0.0015, len(idx))
-        close = base * np.exp(np.cumsum(rets))
-        open_ = np.concatenate([[base], close[:-1]])
-        spread = np.abs(rng.normal(0, 0.001, len(idx))) * close
-        high = np.maximum(open_, close) + spread
-        low = np.minimum(open_, close) - spread
-        regular = (idx.hour * 60 + idx.minute >= 570) & (idx.hour < 16)
-        volume = rng.integers(20_000, 120_000, len(idx)) * np.where(regular, 5, 1)
-        return pd.DataFrame({"open": open_, "high": high, "low": low, "close": close, "volume": volume.astype(float)}, index=idx)[COLUMNS]
+    def _daily(self, sym: str) -> pd.DataFrame:
+        if sym not in self._frames:
+            idx = pd.bdate_range(ORIGIN, HORIZON)
+            rng = np.random.default_rng(zlib.crc32(f"{sym}:{self._seed}".encode()))
+            base = 50 + sum(map(ord, sym)) % 400
+            # Volatility swells and fades, so some names form tightening bases.
+            vol = 0.012 * (1 + 0.7 * np.sin(np.arange(len(idx)) / 35 + rng.uniform(0, 6)))
+            close = base * np.exp(np.cumsum(rng.normal(rng.normal(0.0004, 0.0004), 1, len(idx)) * vol + 0.0003))
+            open_ = np.concatenate([[base], close[:-1]]) * (1 + rng.normal(0, 0.002, len(idx)))
+            wick = np.abs(rng.normal(0, 0.4, len(idx))) * vol * close
+            volume = 2e6 * (vol / 0.012) * rng.lognormal(0, 0.3, len(idx))
+            self._frames[sym] = pd.DataFrame(
+                {"open": open_, "high": np.maximum(open_, close) + wick, "low": np.minimum(open_, close) - wick, "close": close, "volume": volume},
+                index=idx,
+            )[COLUMNS]
+        return self._frames[sym]

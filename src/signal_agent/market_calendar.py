@@ -4,8 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
-import pandas as pd
-
 from .config import ET
 
 
@@ -27,21 +25,18 @@ class MarketCalendar:
         self._cal = mcal.get_calendar(name)
 
     def session(self, day: date) -> Session | None:
-        sched = self._cal.schedule(start_date=day, end_date=day)
-        if sched.empty:
-            return None
-        row = sched.iloc[0]
-        return Session(
-            day=day,
-            open=row["market_open"].tz_convert(ET).to_pydatetime(),
-            close=row["market_close"].tz_convert(ET).to_pydatetime(),
-        )
+        found = self.sessions(day, day)
+        return found[0] if found else None
 
-    def previous_session(self, day: date) -> Session | None:
-        sched = self._cal.schedule(start_date=day - timedelta(days=10), end_date=day - timedelta(days=1))
-        if sched.empty:
-            return None
-        return self.session(pd.Timestamp(sched.index[-1]).date())
+    def sessions(self, start: date, end: date) -> list[Session]:
+        sched = self._cal.schedule(start_date=start, end_date=end)
+        return [
+            Session(ts.date(), row["market_open"].tz_convert(ET).to_pydatetime(), row["market_close"].tz_convert(ET).to_pydatetime())
+            for ts, row in sched.iterrows()
+        ]
+
+    def previous_session(self, day: date) -> Session:
+        return self.sessions(day - timedelta(days=14), day - timedelta(days=1))[-1]
 
     def is_trading_day(self, day: date) -> bool:
         return self.session(day) is not None

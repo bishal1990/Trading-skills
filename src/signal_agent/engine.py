@@ -1,29 +1,34 @@
-"""The trading engine: pre-market prep, 5-minute scans, exits, flatten and journal."""
+"""The trading engine.
+
+After each close `scan` judges all S&P 500 companies and queues orders. During the next session
+`monitor` fills queued orders and manages open positions on completed 5-minute bars. The backtest
+drives the same methods with one daily bar at a time.
+"""
 from __future__ import annotations
 
-import json
 import logging
-import math
 from collections import Counter
 from datetime import date, datetime, timedelta
-from pathlib import Path
 
 import pandas as pd
 
-from .broker.base import BUY_TO_OPEN, SELL_TO_CLOSE, BrokerClient, OrderRequest
+from .broker.base import BUY as BUY_ORDER
+from .broker.base import SELL, BrokerClient, OrderRequest, Position
 from .config import ET, Settings
-from .data.base import MarketDataProvider, completed_bars, regular_session
+from .data.base import MarketDataProvider, completed_bars
 from .db import Database
-from .events import EventCalendar
-from .indicators import add_indicators
-from .levels import KeyLevels, opening_range, premarket_levels, previous_day_levels
+from .events import EarningsCalendar
+from .indicators import add_indicators, rs_ratings
 from .market_calendar import MarketCalendar, Session
 from .notifier import Notifier
-from .options import quote, select_contract
-from .strategy import CALL, evaluate
+from .risk import initial_stop, share_count
+from .strategy import BUY, SETUP, evaluate, market_uptrend
+from .universe import Company
 
 log = logging.getLogger(__name__)
-MULT = 100
+
+HISTORY_DAYS = 460  # calendar days: 253 sessions for relative strength, with room to spare
+SETTLE = timedelta(minutes=20)  # daily bars are final, and free to query, this long after the close
 
 
 class Engine:
@@ -34,6 +39,7 @@ class Engine:
         broker: BrokerClient,
         db: Database,
         notifier: Notifier,
+        universe: dict[str, Company],
         calendar: MarketCalendar | None = None,
     ):
         self.s = settings
@@ -41,245 +47,246 @@ class Engine:
         self.broker = broker
         self.db = db
         self.notifier = notifier
+        self.universe = universe
         self.calendar = calendar or MarketCalendar()
-        self.events = EventCalendar.load(settings.events_path)
-        self._levels: dict[str, KeyLevels] = {}
-        self._levels_day: date | None = None
 
     # ------------------------------------------------------------------ helpers
-    @property
-    def symbols(self) -> list[str]:
-        return list(dict.fromkeys([*self.s.benchmarks, *self.s.watchlist]))
-
-    def _session(self, now: datetime) -> Session | None:
-        return self.calendar.session(now.astimezone(ET).date())
-
-    def _levels_for(self, day: date) -> dict[str, KeyLevels]:
-        if self._levels_day != day:
-            self._levels = {sym: KeyLevels(**data) for sym, data in self.db.load_levels(day).items()}
-            self._levels_day = day
-        return self._levels
-
-    def _save_levels(self, day: date) -> None:
-        for sym, lv in self._levels.items():
-            self.db.save_levels(day, sym, lv.as_dict())
-
-    def _fetch(self, now: datetime, session: Session, include_extended: bool = False) -> dict[str, pd.DataFrame]:
-        prev = self.calendar.previous_session(session.day)
-        start = prev.open if prev else session.open - timedelta(days=1)
-        raw = self.provider.get_bars(self.symbols, start - timedelta(hours=6), now)
-        out = {}
-        for sym, df in raw.items():
-            df = completed_bars(df, now)
-            if not include_extended:
-                parts = [regular_session(df, session.open, session.close)]
-                if prev:
-                    parts.insert(0, regular_session(df, prev.open, prev.close))
-                df = pd.concat(parts)
-            out[sym] = df
-        return out
-
-    def flatten_time(self, session: Session) -> datetime:
-        """15:50 ET normally; 10 minutes before the bell on early-close days."""
-        regular = datetime.combine(session.day, self.s.flatten_time, tzinfo=ET)
-        return min(regular, session.close - timedelta(minutes=10))
-
-    # ------------------------------------------------------------------ jobs
-    def premarket(self, now: datetime) -> None:
-        session = self._session(now)
-        if session is None:
-            log.info("Market closed today; skipping pre-market job")
-            return
-        self.events = EventCalendar.load(self.s.events_path)
-        prev = self.calendar.previous_session(session.day)
-        bars = self._fetch(now, session, include_extended=True)
-        levels = self._levels_for(session.day)
-        for sym in self.symbols:
-            df = bars.get(sym, pd.DataFrame())
-            lv = levels.setdefault(sym, KeyLevels())
-            if prev is not None:
-                lv.pdh, lv.pdl = previous_day_levels(df, prev.open, prev.close)
-            lv.pmh, lv.pml = premarket_levels(df, session.open)
-        self._save_levels(session.day)
-        blackout = [s for s in self.symbols if self.events.has_earnings(s, now, self.s.earnings_lookahead_hours)]
-        macro_today = [f"{e.name} @ {e.at:%H:%M}" for e in self.events.macro if e.at.date() == session.day]
-        msg = [f"Pre-market {session.day} ({'early close ' + session.close.strftime('%H:%M') if session.is_early_close else 'full day'})"]
-        if macro_today:
-            msg.append("Macro: " + ", ".join(macro_today))
-        if blackout:
-            msg.append("Earnings blackout: " + ", ".join(blackout))
-        log.info(" | ".join(msg))
-
-    def cache_opening_range(self, now: datetime) -> None:
-        session = self._session(now)
-        if session is None:
-            return
-        bars = self._fetch(now, session)
-        levels = self._levels_for(session.day)
-        for sym in self.symbols:
-            lv = levels.setdefault(sym, KeyLevels())
-            lv.orh, lv.orl = opening_range(bars.get(sym, pd.DataFrame()), session.open, self.s.opening_buffer_mins)
-        self._save_levels(session.day)
-        log.info("Opening range cached for %d symbols", len(levels))
-
-    def scan(self, now: datetime) -> list:
-        session = self._session(now)
-        if session is None or not (session.open < now <= session.close):
-            return []
-        bars = self._fetch(now, session)
-        frames = {sym: add_indicators(df, self.s) if len(df) else None for sym, df in bars.items()}
-        self.manage_exits(now, session, frames)
-        if now >= self.flatten_time(session):
-            self.flatten(now)
-
-        levels = self._levels_for(session.day)
-        bench = {b: frames.get(b) for b in self.s.benchmarks}
-        evaluations = []
-        for sym in self.s.watchlist:
-            ev = evaluate(
-                sym,
-                frames.get(sym),
-                now=now,
-                session_open=session.open,
-                session_close=session.close,
-                benchmarks=bench,
-                levels=levels.get(sym, KeyLevels()),
-                events=self.events,
-                s=self.s,
-                halted=self.provider.is_halted(sym),
-            )
-            self.db.log_evaluation(now, ev)
-            evaluations.append(ev)
-            if ev.passed:
-                self._enter(ev, now)
-        passed = [e.symbol + ":" + e.direction for e in evaluations if e.passed]
-        log.info("Scan %s: %d evaluated, signals=%s", now.strftime("%H:%M"), len(evaluations), passed or "none")
-        return evaluations
-
-    def flatten(self, now: datetime, reason: str = "eod_flatten") -> int:
-        positions = self.broker.get_positions()
-        if not positions:
-            return 0
-        session = self._session(now)
-        frames = {}
-        if session is not None:
-            frames = {s: df for s, df in self._fetch(now, session).items() if len(df)}
-        for pos in positions:
-            df = frames.get(pos.underlying)
-            spot = float(df["close"].iloc[-1]) if df is not None else pos.entry_underlying
-            self._exit(pos, spot, now, reason)
-        return len(positions)
-
-    def journal(self, now: datetime) -> str:
+    def last_completed_session(self, now: datetime) -> Session:
         day = now.astimezone(ET).date()
-        body = build_journal(self.db, day)
-        self.db.save_journal(day, now, body)
-        out = Path(self.s.db_path).parent / "journal" / f"{day}.md"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(body)
+        session = self.calendar.session(day)
+        if session is not None and now >= session.close + SETTLE:
+            return session
+        return self.calendar.previous_session(day)
+
+    def equity(self) -> float:
+        return self.broker.get_account_balance() + sum(p.qty * p.last_price for p in self.broker.get_positions())
+
+    def _company(self, symbol: str) -> str:
+        c = self.universe.get(symbol)
+        return c.cik if c else symbol
+
+    def _alert(self, text: str) -> None:
+        self.notifier.send(f"[{self.s.trading_mode.upper()}] {text}")
+
+    # ------------------------------------------------------------------ after the close
+    def scan(self, now: datetime) -> str:
+        """Judge every company at the last completed close, queue orders and send the report."""
+        self.reconcile_splits(now)
+        self.update_positions(now)
+        day = self.last_completed_session(now).day
+        held = [p.symbol for p in self.broker.get_positions()]
+        symbols = list(dict.fromkeys([self.s.benchmark, *self.universe, *held]))
+        daily = self.provider.get_daily(symbols, day - timedelta(days=HISTORY_DAYS), day)
+        frames = {sym: add_indicators(df) for sym, df in daily.items() if len(df)}
+        evaluations = self.scan_day(day, frames)
+        if not any(e.reasons != ["missing_or_stale_bar"] for e in evaluations):
+            raise RuntimeError(f"No daily bars for {day}; nothing was saved")
+        body = build_report(self, day, evaluations, market_uptrend(frames.get(self.s.benchmark), day))
+        self.db.save_report(day, body)
         self.notifier.send(body)
         return body
 
-    # ------------------------------------------------------------------ trading
-    def _risk_blocked(self, now: datetime, symbol: str) -> str | None:
-        positions = self.broker.get_positions()
+    def scan_day(self, day: date, frames: dict[str, pd.DataFrame]) -> list:
+        """`frames` hold indicators and may extend past `day`; later bars are never read."""
+        ts = pd.Timestamp(day)
+        earnings = EarningsCalendar.load(self.s.events_path)
+        scores = {sym: frames[sym].at[ts, "rs_score"] for sym in self.universe if sym in frames and ts in frames[sym].index}
+        ratings = rs_ratings(scores)
+        evaluations = [
+            evaluate(sym, frames.get(sym), day, ratings.get(sym), self.s, earnings.reports_soon(sym, day, self.s.earnings_buffer_days))
+            for sym in self.universe
+        ]
+        pending = []
+        for pos in self.broker.get_positions():
+            df = frames.get(pos.symbol)
+            if df is not None and ts in df.index and df.at[ts, "close"] < df.at[ts, "sma50"]:
+                pending.append({"symbol": pos.symbol, "side": SELL, "reason": "closed_below_50_day"})
+        if not self.s.require_market_uptrend or market_uptrend(frames.get(self.s.benchmark), day):
+            buys = sorted((e for e in evaluations if e.status == BUY), key=lambda e: -e.metrics["rs"])
+            pending += [
+                {"symbol": e.symbol, "side": BUY_ORDER, "rank": n, "pivot": e.base.pivot, "base_low": e.base.low, "close": e.metrics["close"], "reason": "vcp_breakout"}
+                for n, e in enumerate(buys)
+            ]
+        if any(e.reasons != ["missing_or_stale_bar"] for e in evaluations):
+            self.db.save_scan(day, evaluations, pending)
+        return evaluations
+
+    # ------------------------------------------------------------------ during the session
+    def monitor(self, now: datetime) -> None:
+        """Runs every 5 minutes while the market is open."""
+        session = self.calendar.session(now.astimezone(ET).date())
+        if session is None or not session.open < now < session.close:
+            return
+        # Stops come first, so a failed catch-up scan can't hold them up.
+        self.reconcile_splits(now)
+        self.update_positions(now)
+        previous = self.calendar.previous_session(session.day)
+        if not self.db.scanned(previous.day):  # the machine was off at the last close
+            log.info("No scan saved for %s; running it now", previous.day)
+            self.scan(now)
+        symbols = {r["symbol"] for side in (BUY_ORDER, SELL) for r in self.db.pending(side)}
+        if symbols:
+            bars = self._regular_bars(sorted(symbols), session.open, now)
+            prices = {sym: float(df["close"].iloc[-1]) for sym, df in bars.items() if len(df)}
+            self.fill_pending(previous.day, prices, _floor(now))
+
+    def fill_pending(self, signal_day: date, prices: dict[str, float], now: datetime) -> None:
+        """Execute orders queued by the scan of `signal_day`. Symbols without a price wait."""
+        for row in self.db.pending(SELL):
+            pos = next((p for p in self.broker.get_positions() if p.symbol == row["symbol"]), None)
+            if pos is None:
+                self.db.drop_pending(row["symbol"], SELL)
+            elif row["symbol"] in prices:
+                self._sell(pos, pos.qty, prices[pos.symbol], now, row["reason"])
+        for row in self.db.pending(BUY_ORDER):
+            if row["day"] != signal_day.isoformat():
+                self.db.drop_pending(row["symbol"], BUY_ORDER)
+            elif row["symbol"] in prices:
+                why = self._buy(row, prices[row["symbol"]], now)
+                if why:
+                    log.info("Buy of %s skipped: %s", row["symbol"], why)
+                self.db.drop_pending(row["symbol"], BUY_ORDER)
+
+    def _buy(self, row, price: float, now: datetime) -> str | None:
+        """Buy, or return the reason for not buying."""
+        sym, positions = row["symbol"], self.broker.get_positions()
+        if price < row["pivot"]:
+            return "fell back below the pivot"
+        if price > row["pivot"] * (1 + self.s.max_chase_pct):
+            return "too far above the pivot"
         if len(positions) >= self.s.max_open_positions:
-            return "max_open_positions"
-        if any(p.underlying == symbol for p in positions):
-            return "already_in_symbol"
-        realized = getattr(self.broker, "realized_pnl", lambda d: 0.0)(now.astimezone(ET).date())
-        if realized <= -self.s.max_daily_loss_pct * self.s.account_size:
-            return "daily_loss_limit"
+            return "already at the position limit"
+        if self._company(sym) in {self._company(p.symbol) for p in positions}:
+            return "company already held"
+        entry = price * (1 + self.s.slippage_pct)
+        stop = initial_stop(entry, row["base_low"], self.s)
+        # A cent of headroom, because the fill price is rounded to the cent.
+        qty = share_count(entry + 0.01, stop, self.equity(), self.broker.get_account_balance(), self.s)
+        if qty < 1:
+            return "not enough cash for one share"
+        order = OrderRequest(sym, BUY_ORDER, qty, price, stop=stop, reason=row["reason"], ref_day=row["day"], ref_close=row["close"])
+        res = self.broker.submit_order(order, now)
+        if res.status != "FILLED":
+            return res.message or res.status
+        self._alert(
+            f"BUY {sym} x{qty} @ {res.fill_price:.2f}\n"
+            f"Pivot {row['pivot']:.2f} | Stop {stop:.2f} ({stop / res.fill_price - 1:.1%}) | Risk ${(res.fill_price - stop) * qty:,.0f}"
+        )
         return None
 
-    def _enter(self, ev, now: datetime) -> None:
-        blocked = self._risk_blocked(now, ev.symbol)
-        if blocked:
-            log.info("Signal %s %s not taken: %s", ev.symbol, ev.direction, blocked)
+    def update_positions(self, now: datetime) -> None:
+        """Apply every completed regular-hours bar that open positions have not seen yet."""
+        positions = self.broker.get_positions()
+        if not positions:
             return
-        spot = ev.metrics["close"]
-        chain = self.broker.get_option_chain(ev.symbol, spot, now)
-        contract = select_contract(chain, ev.direction, self.s.target_delta, self.s.max_spread_pct)
-        if contract is None:
-            log.info("No suitable %s contract for %s", ev.direction, ev.symbol)
-            return
-        risk_per_contract = contract.ask * self.s.stop_loss_pct * MULT
-        budget = self.s.account_size * self.s.risk_per_trade_pct
-        qty = max(1, min(self.s.max_contracts, math.floor(budget / risk_per_contract))) if risk_per_contract > 0 else 1
-        res = self.broker.submit_order(OrderRequest(contract, BUY_TO_OPEN, qty, spot, reason="signal"), now)
+        bars = self._regular_bars([p.symbol for p in positions], min(p.checked_until for p in positions), now)
+        for pos in positions:
+            df = bars.get(pos.symbol)
+            if df is None:
+                continue
+            for start, bar in df[df.index >= pd.Timestamp(pos.checked_until)].iterrows():
+                if not self.apply_bar(pos.symbol, bar, (start + pd.Timedelta(minutes=5)).to_pydatetime()):
+                    break
+
+    def apply_bar(self, symbol: str, bar, end: datetime) -> bool:
+        """Manage one position on one completed bar. Returns False once it is closed.
+
+        The stop is checked first: when a bar touches both the stop and a target, assume the worse.
+        """
+        pos = next((p for p in self.broker.get_positions() if p.symbol == symbol), None)
+        if pos is None:
+            return False
+        if bar["low"] <= pos.stop:
+            reason = "stop" if pos.stop < pos.entry_price else "breakeven_stop"
+            self._sell(pos, pos.qty, min(float(bar["open"]), pos.stop), end, reason)
+            return False
+        if bar["high"] >= pos.entry_price + self.s.breakeven_r * pos.risk_per_share and pos.stop < pos.entry_price:
+            self.broker.update_stop(symbol, pos.entry_price)
+        target = pos.entry_price + self.s.partial_r * pos.risk_per_share
+        if bar["high"] >= target and pos.qty == pos.initial_qty and pos.qty > 1:
+            self._sell(pos, pos.qty // 2, max(float(bar["open"]), target), end, "partial_profit")
+        self.db.mark(pos.id, float(bar["close"]), end)
+        return True
+
+    def _sell(self, pos: Position, qty: int, price: float, now: datetime, reason: str) -> None:
+        res = self.broker.submit_order(OrderRequest(pos.symbol, SELL, qty, price, reason=reason), now)
         if res.status != "FILLED":
-            log.warning("Entry rejected for %s: %s", contract.symbol, res.message)
+            log.error("Sell of %s x%d was not filled: %s", pos.symbol, qty, res.message or res.status)
             return
-        m = ev.metrics
-        self.notifier.send(
-            f"[{self.s.trading_mode.upper()}] {ev.direction} {ev.symbol} @ {spot:.2f}\n"
-            f"Bought {qty}x {contract.symbol} @ {res.fill_price:.2f} (delta {contract.delta:+.2f}"
-            f"{', synthetic quote' if contract.synthetic else ''})\n"
-            f"VWAP {m['vwap']:.2f} | RVOL {m['rvol']:.1f}x | RSI {m['rsi']:.0f} | ATR {m['atr']:.2f}\n"
-            f"Stop -{self.s.stop_loss_pct:.0%} / Target +{self.s.take_profit_pct:.0%}"
-        )
+        if qty == pos.qty:
+            self.db.drop_pending(pos.symbol, SELL)
+        pnl = (res.fill_price - pos.entry_price) * qty
+        self._alert(f"SELL {pos.symbol} x{qty} @ {res.fill_price:.2f} ({reason.replace('_', ' ')})\nEntry {pos.entry_price:.2f} | P&L {pnl:+,.2f}")
 
-    def _mark(self, pos, spot: float, now: datetime):
-        expiry = date.fromisoformat(pos.expiry)
-        return quote(spot, pos.strike, expiry, pos.right, now, pos.iv, self.s.risk_free_rate, pos.underlying)
+    # ------------------------------------------------------------------ data upkeep
+    def _regular_bars(self, symbols: list[str], start: datetime, now: datetime) -> dict[str, pd.DataFrame]:
+        out = {}
+        sessions: dict[date, Session | None] = {}
+        for sym, df in self.provider.get_intraday(symbols, start, now).items():
+            df = completed_bars(df, now)
+            keep = []
+            for ts in df.index:
+                if ts.date() not in sessions:
+                    sessions[ts.date()] = self.calendar.session(ts.date())
+                ses = sessions[ts.date()]
+                keep.append(ses is not None and ses.open <= ts < ses.close)
+            out[sym] = df[pd.array(keep, dtype=bool)] if len(df) else df
+        return out
 
-    def manage_exits(self, now: datetime, session: Session, frames: dict[str, pd.DataFrame | None]) -> None:
+    def reconcile_splits(self, now: datetime) -> None:
+        """Prices are split-adjusted, so a past close that changed means the stock has split."""
+        today = now.astimezone(ET).date()
+        if self.db.get_meta("splits_checked") == today.isoformat():
+            return
         for pos in self.broker.get_positions():
-            df = frames.get(pos.underlying)
+            ref = date.fromisoformat(pos.ref_day)
+            df = self.provider.get_daily([pos.symbol], ref, ref).get(pos.symbol)
             if df is None or df.empty:
                 continue
-            last = df.iloc[-1]
-            spot = float(last["close"])
-            mid = self._mark(pos, spot, now).mid
-            reason = None
-            if mid <= pos.entry_price * (1 - self.s.stop_loss_pct):
-                reason = "stop_loss"
-            elif mid >= pos.entry_price * (1 + self.s.take_profit_pct):
-                reason = "take_profit"
-            elif pd.notna(last.get("vwap")) and ((pos.right == CALL and spot < last["vwap"]) or (pos.right != CALL and spot > last["vwap"])):
-                reason = "vwap_lost"
-            if reason:
-                self._exit(pos, spot, now, reason)
-
-    def _exit(self, pos, spot: float, now: datetime, reason: str) -> None:
-        contract = self._mark(pos, spot, now)
-        res = self.broker.submit_order(OrderRequest(contract, SELL_TO_CLOSE, pos.qty, spot, reason=reason), now)
-        if res.status == "FILLED":
-            pnl = (res.fill_price - pos.entry_price) * pos.qty * MULT
-            self.notifier.send(
-                f"[{self.s.trading_mode.upper()}] EXIT {pos.contract} x{pos.qty} @ {res.fill_price:.2f} ({reason})\n"
-                f"Entry {pos.entry_price:.2f} -> P&L {pnl:+,.2f}"
-            )
+            ratio = pos.ref_close / float(df["close"].iloc[-1])
+            if abs(ratio - 1) > 0.02:
+                self.db.apply_split(pos.id, ratio, float(df["close"].iloc[-1]))
+                self._alert(f"{pos.symbol} split: position restated at {ratio:.4g} shares for 1")
+        self.db.set_meta("splits_checked", today.isoformat())
 
 
-def build_journal(db: Database, day: date) -> str:
-    evals = db.evaluations_for_day(day)
-    trades = db.conn.execute(
-        "SELECT * FROM positions WHERE substr(entry_time,1,10)=? ORDER BY id", (day.isoformat(),)
-    ).fetchall()
-    fails = Counter()
-    for e in evals:
-        for r in json.loads(e["reasons"] or "[]"):
-            fails[r.split(":")[0]] += 1
-    signals = [e for e in evals if e["passed"]]
-    closed = [t for t in trades if t["status"] == "CLOSED"]
-    wins = [t for t in closed if (t["pnl"] or 0) > 0]
-    total = sum(t["pnl"] or 0 for t in closed)
+def _floor(now: datetime) -> datetime:
+    """Start of the current 5-minute bar, so that bar is applied to a new position once it completes."""
+    return now.replace(minute=now.minute - now.minute % 5, second=0, microsecond=0)
 
-    lines = [f"Daily journal {day}", ""]
-    lines.append(f"Evaluations: {len(evals)} | Signals: {len(signals)} | Trades: {len(trades)}")
-    if closed:
-        lines.append(f"Closed: {len(closed)} | Win rate: {len(wins) / len(closed):.0%} | Net P&L: {total:+,.2f}")
-    lines.append("")
+
+def build_report(engine: Engine, day: date, evaluations: list, uptrend: bool) -> str:
+    db, s = engine.db, engine.s
+    positions = engine.broker.get_positions()
+    lines = [f"Minervini report {day}", f"Market ({s.benchmark}): " + ("uptrend" if uptrend else "not in an uptrend" + (", new buys paused" if s.require_market_uptrend else ""))]
+    counts = Counter(e.status for e in evaluations)
+    in_trend = sum(counts[k] for k in ("BUY", "SETUP", "TREND"))
+    lines.append(f"Scanned {len(evaluations)} | Trend template {in_trend} | Setups {counts[SETUP]} | Breakouts {counts[BUY]}")
+    missing = sum(e.reasons == ["missing_or_stale_bar"] for e in evaluations)
+    if missing:
+        lines.append(f"No current price data for {missing}")
+
+    queued = db.pending(BUY_ORDER)
+    if queued:
+        lines += ["", "Buying next session if still in range:"]
+        lines += [f"- {r['symbol']} up to {r['pivot'] * (1 + s.max_chase_pct):.2f} (pivot {r['pivot']:.2f})" for r in queued]
+    leaving = db.pending(SELL)
+    if leaving:
+        lines += ["", "Selling next session: " + ", ".join(f"{r['symbol']} ({r['reason'].replace('_', ' ')})" for r in leaving)]
+
+    setups = sorted((e for e in evaluations if e.status == SETUP), key=lambda e: e.base.pivot / e.metrics["close"])[:10]
+    if setups:
+        lines += ["", "Closest to a breakout:"]
+        for e in setups:
+            depths = " > ".join(f"{d:.0%}" for d in e.base.depths)
+            lines.append(f"- {e.symbol} {e.metrics['close']:.2f}, pivot {e.base.pivot:.2f} | RS {e.metrics['rs']} | pullbacks {depths}")
+
+    trades = db.conn.execute("SELECT * FROM orders WHERE status='FILLED' AND substr(created_at,1,10)=? ORDER BY id", (day.isoformat(),)).fetchall()
     if trades:
-        lines.append("Trades:")
-        for t in trades:
-            pnl = f"{t['pnl']:+,.2f}" if t["pnl"] is not None else "open"
-            exit_ = f"{t['exit_price']:.2f} ({t['exit_reason']})" if t["exit_price"] is not None else "-"
-            lines.append(f"- {t['entry_time'][11:16]} {t['contract']} x{t['qty']} in {t['entry_price']:.2f} out {exit_} P&L {pnl}")
-        lines.append("")
-    if fails:
-        lines.append("Top filters that blocked setups:")
-        for reason, n in fails.most_common(6):
-            lines.append(f"- {reason}: {n}")
+        lines += ["", "Trades:"] + [f"- {t['side']} {t['symbol']} x{t['qty']} @ {t['price']:.2f} ({t['note'].replace('_', ' ')})" for t in trades]
+    if positions:
+        lines += ["", "Open positions:"]
+        lines += [f"- {p.symbol} x{p.qty} {p.last_price / p.entry_price - 1:+.1%} | stop {p.stop:.2f}" for p in positions]
+    lines += ["", f"Equity ${engine.equity():,.2f}"]
     return "\n".join(lines)
+

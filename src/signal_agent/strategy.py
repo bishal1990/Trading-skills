@@ -1,232 +1,150 @@
-"""Pre-trade gates and the 5-minute entry strategy.
+"""Mark Minervini's trend template and volatility contraction pattern (VCP) on daily bars.
 
-Order of evaluation for each ticker on each completed bar:
-
-1. Data quality      - bars present, not halted, last bar volume > 0, enough history
-2. Time of day       - opening buffer, late-day cutoff, midday chop flag
-3. Blackouts         - macro window (global) and earnings (per ticker)
-4. Trend             - close vs VWAP and 3-bar VWAP slope picks CALL / PUT bias
-5. Momentum          - EMA(9) vs EMA(21) and RSI(14) band
-6. Trigger           - completed candle closes beyond the prior candle's high/low
-7. Regime            - SPY / QQQ VWAP confluence (`one` or `both`; `both` at midday)
-8. Key levels        - no CALL just under PDH/PMH/ORH, no PUT just above PDL/PML/ORL
-9. RVOL              - >= 1.2x (1.5x at midday) of the prior 20-bar average
-10. Extension        - |close - VWAP| <= 2 * ATR(14)
-
-A signal fires only if every gate passes. Every evaluation (pass or fail) is
-returned with its reasons so it can be logged for the post-market journal.
+1. Trend template: eight conditions that define a Stage 2 uptrend.
+2. VCP: a base whose pullbacks get smaller from left to right while volume dries up.
+   The pivot is the high of the last pullback.
+3. Breakout: a close above the pivot on heavy volume, no more than 5% above it.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date
 
+import numpy as np
 import pandas as pd
 
-from .config import ET, Settings
-from .events import EventCalendar
-from .levels import KeyLevels
+BUY, SETUP, TREND, NONE = "BUY", "SETUP", "TREND", "NONE"
 
-CALL = "CALL"
-PUT = "PUT"
-MIN_BARS = 25  # enough for EMA21 / ATR14 / RVOL20 to be meaningful
+
+@dataclass(frozen=True)
+class Base:
+    pivot: float
+    low: float  # low of the final contraction
+    depths: tuple[float, ...]  # pullback depths, oldest first
+    days: int
 
 
 @dataclass
 class Evaluation:
     symbol: str
-    bar_time: datetime | None
-    direction: str | None = None
-    passed: bool = False
-    reasons: list[str] = field(default_factory=list)
+    day: date
+    status: str = NONE
+    reasons: list[str] = field(default_factory=list)  # rules that failed
     metrics: dict = field(default_factory=dict)
-
-    def fail(self, reason: str) -> "Evaluation":
-        self.reasons.append(reason)
-        self.passed = False
-        return self
+    base: Base | None = None
 
 
-@dataclass
-class TimeWindow:
-    tradable: bool
-    midday: bool
-    reason: str | None = None
-
-
-def time_window(now: datetime, session_open: datetime, session_close: datetime, s: Settings) -> TimeWindow:
-    now = now.astimezone(ET)
-    if now < session_open + timedelta(minutes=s.opening_buffer_mins):
-        return TimeWindow(False, False, "opening_buffer")
-    cutoff = min(datetime.combine(now.date(), s.late_cutoff, tzinfo=ET), session_close - timedelta(minutes=30))
-    if now > cutoff:
-        return TimeWindow(False, False, "late_day_cutoff")
-    t = now.time()
-    return TimeWindow(True, s.midday_start <= t < s.midday_end)
-
-
-def vwap_slope(df: pd.DataFrame, bars: int = 3) -> int:
-    """+1 if VWAP strictly rising over the last `bars` bars, -1 if strictly falling, else 0."""
-    v = df["vwap"].iloc[-bars:]
-    if len(v) < bars:
-        return 0
-    diffs = v.diff().iloc[1:]
-    if (diffs > 0).all():
-        return 1
-    if (diffs < 0).all():
-        return -1
-    return 0
-
-
-def regime_ok(direction: str, benchmarks: dict[str, pd.DataFrame], mode: str, s: Settings) -> tuple[bool, dict]:
-    """Benchmark confluence. `benchmarks` holds indicator frames for SPY / QQQ."""
-    detail = {}
-    aligned = []
-    for sym, df in benchmarks.items():
-        if df is None or len(df) < 3:
-            detail[sym] = "no_data"
-            aligned.append(False)
-            continue
-        last = df.iloc[-1]
-        step = df["vwap"].iloc[-1] - df["vwap"].iloc[-2]
-        steep = abs(step) > s.steep_slope_atr_frac * (last["atr"] if pd.notna(last["atr"]) else float("inf"))
-        if direction == CALL:
-            ok = last["close"] > last["vwap"] and not (steep and step < 0)
-        else:
-            ok = last["close"] < last["vwap"] and not (steep and step > 0)
-        detail[sym] = "aligned" if ok else "against"
-        aligned.append(ok)
-    passed = all(aligned) if mode == "both" else any(aligned)
-    return passed, detail
-
-
-def near_wall(direction: str, close: float, atr_value: float, levels: KeyLevels, s: Settings) -> float | None:
-    """Return the level that blocks the trade, or None.
-
-    CALL: blocked if close sits *below* a resistance level within the buffer
-    (a close above it counts as confirmation). PUT is the mirror image.
-    """
-    buffer = max(close * s.level_proximity_pct, s.level_proximity_atr * atr_value)
-    if direction == CALL:
-        for lvl in levels.resistance():
-            if close < lvl and (lvl - close) <= buffer:
-                return lvl
-    else:
-        for lvl in levels.support():
-            if close > lvl and (close - lvl) <= buffer:
-                return lvl
-    return None
-
-
-def evaluate(
-    symbol: str,
-    df: pd.DataFrame | None,
-    *,
-    now: datetime,
-    session_open: datetime,
-    session_close: datetime,
-    benchmarks: dict[str, pd.DataFrame],
-    levels: KeyLevels,
-    events: EventCalendar,
-    s: Settings,
-    halted: bool = False,
-) -> Evaluation:
-    """Evaluate one ticker. `df` must contain only completed bars with indicators attached."""
-    bar_time = df.index[-1].to_pydatetime() if df is not None and len(df) else None
-    ev = Evaluation(symbol=symbol, bar_time=bar_time)
-
-    # 1. data quality
-    if df is None or df.empty:
-        return ev.fail("no_bars")
-    if halted:
-        return ev.fail("halted")
-    expected_last = pd.Timestamp(now).tz_convert(ET).floor("5min") - pd.Timedelta(minutes=5)
-    if df.index[-1] < expected_last:
-        return ev.fail("stale_or_missing_bar")
-    last = df.iloc[-1]
-    if not last["volume"] > 0:
-        return ev.fail("zero_volume")
-    session_bars = df[df.index >= pd.Timestamp(session_open)]
-    if len(df) < MIN_BARS or len(session_bars) < 3:
-        return ev.fail("insufficient_history")
-    if last[["vwap", "atr", "rvol", "rsi"]].isna().any():
-        return ev.fail("indicators_not_ready")
-
-    close, vwap, atr_v = float(last["close"]), float(last["vwap"]), float(last["atr"])
-    ev.metrics = {
-        "close": close,
-        "vwap": vwap,
-        "atr": atr_v,
-        "rvol": float(last["rvol"]),
-        "rsi": float(last["rsi"]),
-        "ema_fast": float(last["ema_fast"]),
-        "ema_slow": float(last["ema_slow"]),
+def trend_template(row: pd.Series, rs: int | None, s) -> list[str]:
+    """Return the names of the failed conditions (empty means a Stage 2 uptrend)."""
+    c = row["close"]
+    checks = {
+        "above_150_200_sma": c > row["sma150"] and c > row["sma200"],
+        "sma150_above_sma200": row["sma150"] > row["sma200"],
+        "sma200_rising_1_month": row["sma200"] > row["sma200_month_ago"],
+        "sma50_above_150_200": row["sma50"] > row["sma150"] and row["sma50"] > row["sma200"],
+        "above_sma50": c > row["sma50"],
+        "30pct_above_52w_low": c >= row["low_52w"] * (1 + s.min_above_low_pct),
+        "within_25pct_of_52w_high": c >= row["high_52w"] * (1 - s.max_below_high_pct),
+        "rs_rating": rs is not None and rs >= s.min_rs_rating,
     }
+    return [name for name, ok in checks.items() if not ok]
 
-    # 2. time of day
-    tw = time_window(now, session_open, session_close, s)
-    ev.metrics["midday"] = tw.midday
-    if not tw.tradable:
-        return ev.fail(tw.reason)
 
-    # 3. blackouts
-    macro = events.macro_blackout(now, s.macro_blackout_mins)
-    if macro:
-        return ev.fail(f"macro_blackout:{macro.name}")
-    if events.has_earnings(symbol, now, s.earnings_lookahead_hours):
-        return ev.fail("earnings_blackout")
+def find_contractions(high: np.ndarray, low: np.ndarray, min_depth: float) -> list[tuple[int, int, float]]:
+    """Split a window into successive pullbacks as (high index, low index, depth).
 
-    # 4. trend (picks direction)
-    slope = vwap_slope(session_bars)
-    if close > vwap and slope > 0:
-        ev.direction = CALL
-    elif close < vwap and slope < 0:
-        ev.direction = PUT
+    Start at the highest high, go to the lowest low after it, then repeat on what remains.
+    """
+    out, start = [], 0
+    while start < len(high) - 1:
+        i = start + int(np.argmax(high[start:]))
+        if i >= len(high) - 1:
+            break
+        j = i + 1 + int(np.argmin(low[i + 1 :]))
+        depth = 1 - low[j] / high[i]
+        if depth < min_depth:
+            break
+        out.append((i, j, float(depth)))
+        start = j + 1
+    return out
+
+
+def find_base(df: pd.DataFrame, end: int, s) -> tuple[Base | None, str | None]:
+    """Look for a VCP in the bars before position `end` (exclusive). Returns (base, failed rule)."""
+    window = df.iloc[max(0, end - s.base_max_days) : end]
+    high, low, vol = (window[c].to_numpy() for c in ("high", "low", "volume"))
+    legs = find_contractions(high, low, s.min_contraction_pct)
+    if len(legs) < s.min_contractions:
+        return None, "too_few_contractions"
+    if len(legs) > s.max_contractions:
+        return None, "too_many_contractions"
+    days = len(window) - legs[0][0]
+    if days < s.base_min_days:
+        return None, "base_too_short"
+    depths = tuple(d for _, _, d in legs)
+    if depths[0] > s.max_base_depth_pct:
+        return None, "base_too_deep"
+    if depths[-1] > s.max_final_contraction_pct or depths[-1] > depths[0] * s.tightening_ratio:
+        return None, "not_tight_enough"
+    if vol[-5:].mean() >= vol[-50:].mean():
+        return None, "volume_not_drying_up"
+    i, j, _ = legs[-1]
+    return Base(pivot=float(high[i]), low=float(low[j]), depths=depths, days=days), None
+
+
+def evaluate(symbol: str, df: pd.DataFrame | None, day: date, rs: int | None, s, earnings_soon: bool = False) -> Evaluation:
+    """Judge `symbol` at the close of `day`; bars after `day` are never read."""
+    ev = Evaluation(symbol, day)
+    end = 0 if df is None else int(df.index.searchsorted(pd.Timestamp(day), side="right"))
+    if end == 0 or df.index[end - 1].date() != day:
+        ev.reasons = ["missing_or_stale_bar"]
+        return ev
+    row = df.iloc[end - 1]
+    if not row["volume"] > 0:
+        ev.reasons = ["zero_volume"]
+        return ev
+    if row[["sma200_month_ago", "high_52w", "vol50_prior", "rs_score"]].isna().any():
+        ev.reasons = ["under_1_year_of_history"]
+        return ev
+    volume_ratio = row["volume"] / row["vol50_prior"] if row["vol50_prior"] > 0 else 0.0
+    ev.metrics = {"close": float(row["close"]), "rs": rs, "volume_ratio": round(float(volume_ratio), 2)}
+
+    ev.reasons = trend_template(row, rs, s)
+    if ev.reasons:
+        return ev
+    ev.status = TREND
+
+    # The base has to exist before today, so today's bar can't define its own pivot.
+    base, _ = find_base(df, end - 1, s)
+    if base is not None and row["close"] > base.pivot:
+        ev.base = base
+        if volume_ratio < s.breakout_volume_ratio:
+            ev.reasons.append("breakout_volume_too_low")
+        if row["close"] > base.pivot * (1 + s.max_chase_pct):
+            ev.reasons.append("extended_past_pivot")
+        if earnings_soon:
+            ev.reasons.append("earnings_soon")
+        if not ev.reasons:
+            ev.status = BUY
     else:
-        return ev.fail("no_vwap_trend")
-
-    # 5. momentum
-    rsi_v = ev.metrics["rsi"]
-    if ev.direction == CALL:
-        if not last["ema_fast"] > last["ema_slow"]:
-            return ev.fail("ema_not_aligned")
-        if not s.rsi_call_min <= rsi_v <= s.rsi_call_max:
-            return ev.fail("rsi_out_of_band")
-    else:
-        if not last["ema_fast"] < last["ema_slow"]:
-            return ev.fail("ema_not_aligned")
-        if not s.rsi_put_min <= rsi_v <= s.rsi_put_max:
-            return ev.fail("rsi_out_of_band")
-
-    # 6. trigger candle
-    prev = df.iloc[-2]
-    if ev.direction == CALL and not (close > prev["high"] and close > last["open"]):
-        return ev.fail("no_trigger")
-    if ev.direction == PUT and not (close < prev["low"] and close < last["open"]):
-        return ev.fail("no_trigger")
-
-    # 7. regime
-    mode = "both" if tw.midday else s.regime_mode
-    ok, detail = regime_ok(ev.direction, benchmarks, mode, s)
-    ev.metrics["regime"] = detail
-    if not ok:
-        return ev.fail(f"regime_against({mode})")
-
-    # 8. key levels
-    wall = near_wall(ev.direction, close, atr_v, levels, s)
-    if wall is not None:
-        ev.metrics["wall"] = wall
-        return ev.fail("near_key_level")
-
-    # 9. RVOL
-    need = s.rvol_midday_min if tw.midday else s.rvol_min
-    if ev.metrics["rvol"] < need:
-        return ev.fail(f"rvol_below_{need}")
-
-    # 10. extension
-    if abs(close - vwap) > s.max_vwap_ext_atr * atr_v:
-        return ev.fail("overextended_from_vwap")
-
-    ev.passed = True
+        # No breakout today: is there a base, today's bar included, that could break out next?
+        ev.base, why = find_base(df, end, s)
+        if ev.base is None:
+            ev.reasons.append(why)
+        else:
+            ev.status = SETUP
+    if ev.base is not None:
+        b = ev.base
+        ev.metrics |= {"pivot": b.pivot, "base_low": b.low, "contractions": [round(d, 3) for d in b.depths], "base_days": b.days}
     return ev
 
+
+def market_uptrend(df: pd.DataFrame | None, day: date) -> bool:
+    """New buys need the benchmark above its 50- and 200-day averages. Missing data blocks buys."""
+    if df is None:
+        return False
+    end = int(df.index.searchsorted(pd.Timestamp(day), side="right"))
+    if end == 0 or df.index[end - 1].date() != day:
+        return False
+    row = df.iloc[end - 1]
+    return bool(row["close"] > row["sma50"] and row["close"] > row["sma200"])

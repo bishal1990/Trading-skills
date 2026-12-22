@@ -7,14 +7,10 @@ live run is a dry run until `LIVE_DRY_RUN=false` is set explicitly.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
-from datetime import time
+from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
-
-DEFAULT_BENCHMARKS = ("SPY", "QQQ")
-DEFAULT_WATCHLIST = ("SPY", "QQQ", "NVDA", "TSLA", "AAPL", "AMD", "META", "MSFT", "AMZN", "PLTR")
 
 LIVE_OVERRIDE_PHRASE = "I_UNDERSTAND_THE_RISK"
 
@@ -39,18 +35,6 @@ def _env_bool(name: str, default: bool) -> bool:
     return _env(name, "true" if default else "false").lower() in {"1", "true", "yes", "on"}
 
 
-def _env_list(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
-    raw = os.environ.get(name)
-    if not raw:
-        return default
-    return tuple(t.strip().upper() for t in raw.split(",") if t.strip())
-
-
-def _parse_hhmm(value: str) -> time:
-    h, m = value.split(":")
-    return time(int(h), int(m))
-
-
 @dataclass(frozen=True)
 class Settings:
     # --- safety ---
@@ -58,71 +42,61 @@ class Settings:
     live_dry_run: bool = True
 
     # --- universe ---
-    benchmarks: tuple[str, ...] = DEFAULT_BENCHMARKS
-    watchlist: tuple[str, ...] = DEFAULT_WATCHLIST
+    benchmark: str = "SPY"  # market trend only, never bought
+    sp500_path: str = "config/sp500.csv"
+    sp500_refresh: bool = True
 
-    # --- time gates (ET) ---
-    opening_buffer_mins: int = 15
-    midday_start: time = time(11, 30)
-    midday_end: time = time(13, 30)
-    late_cutoff: time = time(15, 30)
-    flatten_time: time = time(15, 50)
-    bar_settle_seconds: int = 3
-    macro_blackout_mins: int = 15
-    earnings_lookahead_hours: int = 24
+    # --- trend template ---
+    min_above_low_pct: float = 0.30
+    max_below_high_pct: float = 0.25
+    min_rs_rating: int = 70
 
-    # --- regime ---
-    regime_mode: str = "one"  # "one" | "both"
-    steep_slope_atr_frac: float = 0.10  # VWAP move per bar > 0.10*ATR counts as "steep"
+    # --- volatility contraction pattern ---
+    base_min_days: int = 15
+    base_max_days: int = 130
+    min_contractions: int = 2
+    max_contractions: int = 6
+    min_contraction_pct: float = 0.02  # smaller wiggles are noise
+    max_base_depth_pct: float = 0.35
+    max_final_contraction_pct: float = 0.10
+    tightening_ratio: float = 0.60  # last pullback at most 60% as deep as the first
 
-    # --- levels ---
-    level_proximity_pct: float = 0.0015
-    level_proximity_atr: float = 0.25
+    # --- entry ---
+    breakout_volume_ratio: float = 1.4
+    max_chase_pct: float = 0.05
+    require_market_uptrend: bool = True
+    earnings_buffer_days: int = 5
 
-    # --- volume / extension ---
-    rvol_min: float = 1.2
-    rvol_midday_min: float = 1.5
-    rvol_lookback: int = 20
-    atr_period: int = 14
-    max_vwap_ext_atr: float = 2.0
-
-    # --- strategy ---
-    ema_fast: int = 9
-    ema_slow: int = 21
-    rsi_period: int = 14
-    rsi_call_min: float = 50.0
-    rsi_call_max: float = 72.0
-    rsi_put_min: float = 28.0
-    rsi_put_max: float = 50.0
-
-    # --- options / risk ---
-    target_delta: float = 0.45
-    max_spread_pct: float = 0.10
-    default_iv: float = 0.35
-    risk_free_rate: float = 0.04
+    # --- risk ---
     account_size: float = 25_000.0
-    risk_per_trade_pct: float = 0.01
-    max_contracts: int = 10
-    max_open_positions: int = 3
-    max_daily_loss_pct: float = 0.03
-    stop_loss_pct: float = 0.30
-    take_profit_pct: float = 0.50
-    slippage_pct: float = 0.02
+    risk_per_trade_pct: float = 0.0125
+    max_position_pct: float = 0.25
+    max_open_positions: int = 6
+    max_stop_pct: float = 0.08
+    min_stop_pct: float = 0.03
+    breakeven_r: float = 2.0  # move the stop to the entry price at this multiple of initial risk
+    partial_r: float = 3.0  # sell half at this multiple
+    slippage_pct: float = 0.001
 
     # --- io ---
-    db_path: str = "data/signal_agent.sqlite"
+    db_path: str = "data/minervini.sqlite"
     events_path: str = "config/events.yaml"
     data_provider: str = "alpaca"  # "alpaca" | "synthetic"
     alpaca_key_id: str = ""
     alpaca_secret_key: str = ""
-    alpaca_data_feed: str = "iex"
+    daily_feed: str = "sip"
+    intraday_feed: str = "iex"
     notifier: str = "console"  # "console" | "bluebubbles" | "osascript" | "webhook"
     imessage_recipient: str = ""
     bluebubbles_url: str = ""
     bluebubbles_password: str = ""
     webhook_url: str = ""
 
-    extra: dict = field(default_factory=dict)
+    def __post_init__(self):
+        if not 0 < self.min_stop_pct <= self.max_stop_pct <= 0.10:
+            raise ValueError("Stops must satisfy 0 < MIN_STOP_PCT <= MAX_STOP_PCT <= 0.10")
+        if not 0 < self.risk_per_trade_pct <= 0.025:
+            raise ValueError("RISK_PER_TRADE_PCT must be above 0 and at most 0.025")
 
     @property
     def is_paper(self) -> bool:
@@ -137,38 +111,31 @@ class Settings:
             raise LiveTradingNotAllowed(
                 "TRADING_MODE=live requires ALLOW_LIVE_TRADING=" + LIVE_OVERRIDE_PHRASE
             )
-        regime_mode = _env("REGIME_MODE", "one").lower()
-        if regime_mode not in {"one", "both"}:
-            raise ValueError("REGIME_MODE must be 'one' or 'both'")
         return cls(
             trading_mode=mode,
             live_dry_run=_env_bool("LIVE_DRY_RUN", True),
-            benchmarks=_env_list("BENCHMARKS", DEFAULT_BENCHMARKS),
-            watchlist=_env_list("WATCHLIST", DEFAULT_WATCHLIST),
-            opening_buffer_mins=_env_int("OPENING_BUFFER_MINS", 15),
-            midday_start=_parse_hhmm(_env("MIDDAY_START", "11:30")),
-            midday_end=_parse_hhmm(_env("MIDDAY_END", "13:30")),
-            late_cutoff=_parse_hhmm(_env("LATE_CUTOFF", "15:30")),
-            flatten_time=_parse_hhmm(_env("FLATTEN_TIME", "15:50")),
-            bar_settle_seconds=_env_int("BAR_SETTLE_SECONDS", 3),
-            macro_blackout_mins=_env_int("MACRO_BLACKOUT_MINS", 15),
-            regime_mode=regime_mode,
-            rvol_min=_env_float("RVOL_MIN", 1.2),
-            rvol_midday_min=_env_float("RVOL_MIDDAY_MIN", 1.5),
-            max_vwap_ext_atr=_env_float("MAX_VWAP_EXT_ATR", 2.0),
-            target_delta=_env_float("TARGET_DELTA", 0.45),
-            account_size=_env_float("ACCOUNT_SIZE", 25_000.0),
-            risk_per_trade_pct=_env_float("RISK_PER_TRADE_PCT", 0.01),
-            max_open_positions=_env_int("MAX_OPEN_POSITIONS", 3),
-            max_daily_loss_pct=_env_float("MAX_DAILY_LOSS_PCT", 0.03),
-            stop_loss_pct=_env_float("STOP_LOSS_PCT", 0.30),
-            take_profit_pct=_env_float("TAKE_PROFIT_PCT", 0.50),
-            db_path=_env("DB_PATH", "data/signal_agent.sqlite"),
-            events_path=_env("EVENTS_PATH", "config/events.yaml"),
-            data_provider=_env("DATA_PROVIDER", "alpaca").lower(),
+            sp500_refresh=_env_bool("SP500_REFRESH", cls.sp500_refresh),
+            min_rs_rating=_env_int("MIN_RS_RATING", cls.min_rs_rating),
+            breakout_volume_ratio=_env_float("BREAKOUT_VOLUME_RATIO", cls.breakout_volume_ratio),
+            max_chase_pct=_env_float("MAX_CHASE_PCT", cls.max_chase_pct),
+            require_market_uptrend=_env_bool("REQUIRE_MARKET_UPTREND", cls.require_market_uptrend),
+            earnings_buffer_days=_env_int("EARNINGS_BUFFER_DAYS", cls.earnings_buffer_days),
+            account_size=_env_float("ACCOUNT_SIZE", cls.account_size),
+            risk_per_trade_pct=_env_float("RISK_PER_TRADE_PCT", cls.risk_per_trade_pct),
+            max_position_pct=_env_float("MAX_POSITION_PCT", cls.max_position_pct),
+            max_open_positions=_env_int("MAX_OPEN_POSITIONS", cls.max_open_positions),
+            max_stop_pct=_env_float("MAX_STOP_PCT", cls.max_stop_pct),
+            min_stop_pct=_env_float("MIN_STOP_PCT", cls.min_stop_pct),
+            breakeven_r=_env_float("BREAKEVEN_R", cls.breakeven_r),
+            partial_r=_env_float("PARTIAL_R", cls.partial_r),
+            sp500_path=_env("SP500_PATH", cls.sp500_path),
+            db_path=_env("DB_PATH", cls.db_path),
+            events_path=_env("EVENTS_PATH", cls.events_path),
+            data_provider=_env("DATA_PROVIDER", cls.data_provider).lower(),
             alpaca_key_id=_env("ALPACA_API_KEY_ID", ""),
             alpaca_secret_key=_env("ALPACA_API_SECRET_KEY", ""),
-            alpaca_data_feed=_env("ALPACA_DATA_FEED", "iex"),
+            daily_feed=_env("DAILY_FEED", cls.daily_feed),
+            intraday_feed=_env("INTRADAY_FEED", cls.intraday_feed),
             notifier=_env("NOTIFIER", "console").lower(),
             imessage_recipient=_env("IMESSAGE_RECIPIENT", ""),
             bluebubbles_url=_env("BLUEBUBBLES_URL", ""),

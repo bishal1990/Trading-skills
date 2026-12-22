@@ -26,3 +26,10 @@ def test_rejects_unknown_mode(monkeypatch):
     monkeypatch.setenv("TRADING_MODE", "yolo")
     with pytest.raises(ValueError):
         Settings.from_env()
+
+
+@pytest.mark.parametrize("name, value", [("MAX_STOP_PCT", "0.30"), ("RISK_PER_TRADE_PCT", "0.10")])
+def test_rejects_unsafe_risk(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError):
+        Settings.from_env()
